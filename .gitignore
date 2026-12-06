@@ -1,0 +1,16 @@
+# Окружения Python
+.venv/
+.venv-build/
+__pycache__/
+
+# Компилятор Zig: скачивается отдельно
+tools/
+
+# Кэш предметов из игры, настройки и журнал: данные пользователя
+data/
+
+# Собранные файлы: DLL и ZIP идут только в релиз
+native/*.dll
+native/*.lib
+native/*.pdb
+release/
