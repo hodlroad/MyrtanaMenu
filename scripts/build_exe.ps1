@@ -30,8 +30,14 @@ Set-Content $entry "from myrtana_menu.app import main`nmain()" -Encoding utf8NoB
     $entry
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-# Рядом с EXE: наша лицензия, инструкция и лицензии компонентов
 $app = Join-Path $work 'dist\MyrtanaMenu'
+
+# ZenKit приносит библиотеки под все системы, для Windows нужна только .dll
+$zenkitNative = Join-Path $app '_internal\zenkit\native'
+Get-ChildItem $zenkitNative -File | Where-Object Extension -ne '.dll' | Remove-Item
+if (-not (Get-ChildItem $zenkitNative -Filter *.dll)) { throw "В $zenkitNative не осталось библиотеки ZenKit для Windows" }
+
+# Рядом с EXE: наша лицензия, инструкция и лицензии компонентов
 Copy-Item (Join-Path $root 'LICENSE'), (Join-Path $root 'README.md') $app
 $licenses = New-Item -ItemType Directory (Join-Path $app 'licenses')
 Copy-Item (Join-Path $root 'licenses\*') $licenses
