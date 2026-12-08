@@ -17,7 +17,7 @@
 #include <windows.h>
 
 /* Меняй при любом изменении протокола: меню сверяет версию у загруженной DLL */
-#define BRIDGE_VERSION  7
+#define BRIDGE_VERSION  8
 #define PING_BASE       0x4D454E00  /* «MEN» + версия */
 
 /* Глобальные переменные движка */
@@ -240,6 +240,38 @@ static int script_int_constant(const char *identifier)
     return value;
 }
 
+/* Боевой навык героя в процентах.
+   «Неофициальное обновление» Готики 2 хранит его по частям в массивах скриптов
+   TAL_TRAINING (обучение), TAL_PERMBONUS и TAL_TEMPBONUS (бонус оружия) и при смене
+   оружия пересчитывает шанс из них. Поэтому там меняем обучение и вызываем пересчёт
+   мода, иначе первая же смена оружия вернёт старое значение. */
+static LRESULT set_fight_talent(void *hero, int talent, int value)
+{
+    CALL_VOID_II(ADDR_SET_HITCHANCE, hero, talent, value);
+
+    ScriptSymbol *training = find_script_symbol("TAL_TRAINING", NULL);
+    if (training == NULL)
+        return RESULT_OK;  /* Архолос и обычная Готика 2: хватает шанса в движке */
+    if (training->values == NULL || ((training->metadata >> 12) & 0xF) != SCRIPT_TYPE_INT ||
+        (int)(training->metadata & 0xFFF) <= talent)
+        return RESULT_SCRIPT;
+
+    int index = -1;
+    ScriptSymbol *update = find_script_symbol("UPDATETALENT_HERO", &index);
+    if (update == NULL || index < 0 || ((update->metadata >> 12) & 0xF) != SCRIPT_TYPE_FUNCTION)
+        return RESULT_SCRIPT;
+
+    /* Постоянный бонус остаётся как есть, бонус оружия мод прибавит сам */
+    int permanent = 0;
+    ScriptSymbol *perm = find_script_symbol("TAL_PERMBONUS", NULL);
+    if (perm != NULL && perm->values != NULL && (int)(perm->metadata & 0xFFF) > talent)
+        permanent = perm->values[talent];
+
+    CALL_VOID_II(ADDR_SET_SCRIPT_INT, training, value - permanent, talent);
+    ((CallScriptFn)ADDR_CALL_SCRIPT)((void *)ADDR_PARSER, index, talent);
+    return RESULT_OK;
+}
+
 /* Навык ремесла: проверить и, если просят, выставить нужный уровень */
 static BOOL craft_talent_learned(void *hero, const Craft *craft, int talent, BOOL learn, BOOL *failed)
 {
@@ -405,8 +437,7 @@ static LRESULT run_command(int cmd, int arg, int value)
             return CALL_INT_I(ADDR_GET_HITCHANCE, hero, arg);
         if (value < 0 || value > 100)
             return RESULT_BAD_ARGS;
-        CALL_VOID_II(ADDR_SET_HITCHANCE, hero, arg, value);
-        return RESULT_OK;
+        return set_fight_talent(hero, arg, value);
 
     case CMD_GET_TALENT_SKILL:
     case CMD_SET_TALENT_SKILL:

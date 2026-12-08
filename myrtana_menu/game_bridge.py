@@ -38,7 +38,7 @@ UNSUPPORTED_GAME_TEXT = (
 )
 
 # Совпадает с native/myrtana_hook.c
-BRIDGE_VERSION = 7
+BRIDGE_VERSION = 8
 PING_BASE = 0x4D454E00  # «MEN» + версия в младшем байте (у первой DLL там «U»)
 
 CMD_HERO_IN_WORLD = 1
