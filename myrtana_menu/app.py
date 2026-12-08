@@ -24,9 +24,11 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 # Настройки, кэш и журнал: у EXE в профиле пользователя, ведь папка программы
 # может лежать там, куда писать нельзя (например, Program Files)
 if getattr(sys, "frozen", False):
-    DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / "ArcholosMenu"
+    DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / "MyrtanaMenu"
 else:
     DATA_DIR = PROJECT_DIR / "data"
+# Папка данных версии 1.x, когда меню называлось ArcholosMenu
+OLD_DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / "ArcholosMenu"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 # Свой кэш предметов на каждую игру и мод
 ITEMS_CACHE_DIR = DATA_DIR / "items"
@@ -35,9 +37,9 @@ OLD_ITEMS_CACHE = DATA_DIR / "items.json"
 LOG_FILE = DATA_DIR / "menu.log"
 ICON_FILE = PROJECT_DIR / "assets" / "icon.ico"
 # Свой идентификатор, чтобы панель задач не группировала меню с другими окнами Python
-APP_USER_MODEL_ID = "ArcholosMenu"
+APP_USER_MODEL_ID = "MyrtanaMenu"
 
-log = logging.getLogger("archolos_menu")
+log = logging.getLogger("myrtana_menu")
 
 DEFAULT_SETTINGS = {
     "game_dir": "",
@@ -46,6 +48,9 @@ DEFAULT_SETTINGS = {
     "hotkey": "F6",
 }
 MENU_TITLE = "чит-меню"
+# Класс главного окна tkinter: по нему и заголовку находим уже открытое меню
+TK_WINDOW_CLASS = "TkTopLevel"
+MB_ICONINFORMATION = 0x40
 # Настройки набора с клавиатуры: он заменён на DLL, ключи убираем из старых settings.json
 OBSOLETE_SETTINGS = ("key_hold", "settle_delay", "status_key")
 
@@ -1143,12 +1148,39 @@ class CheatMenuApp:
             return 1
 
 
+def migrate_old_data_dir() -> str | None:
+    """Переносит данные версии 1.x из папки ArcholosMenu. Возвращает текст для журнала."""
+    if not getattr(sys, "frozen", False) or DATA_DIR.exists() or not OLD_DATA_DIR.is_dir():
+        return None
+    try:
+        OLD_DATA_DIR.rename(DATA_DIR)
+    except OSError as error:
+        return f"Не удалось перенести {OLD_DATA_DIR} в {DATA_DIR}: {error}"
+    return f"Перенёс данные из {OLD_DATA_DIR} в {DATA_DIR}"
+
+
 def main() -> None:
+    migrated = migrate_old_data_dir()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         filename=LOG_FILE, encoding="utf-8", level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if migrated:
+        log.info(migrated)
+    # Два меню сразу ловят F6 оба и дерутся за фокус. Заголовок ищем по окончанию:
+    # так находится и меню версии 1.x, где тот же заголовок
+    running = game_window.find_window_by_title(TK_WINDOW_CLASS, MENU_TITLE)
+    if running is not None:
+        log.info("Меню уже запущено, второе не открываю")
+        if game_window.user32.IsWindowVisible(running):
+            game_window.focus_window(running)
+        else:
+            # Спрятанное по F6 окно чужой процесс показать не может: tkinter об этом не узнает
+            ctypes.windll.user32.MessageBoxW(
+                None, "Меню уже запущено. Нажмите F6, чтобы показать его.", "Чит-меню", MB_ICONINFORMATION,
+            )
+        return
     log.info("Меню запущено")
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     root = tk.Tk()

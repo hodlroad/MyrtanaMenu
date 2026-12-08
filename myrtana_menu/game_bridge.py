@@ -1,4 +1,4 @@
-"""Связь с игрой через нашу DLL (native/archolos_hook.dll).
+"""Связь с игрой через нашу DLL (native/myrtana_hook.dll).
 
 DLL подгружаем в запущенный Gothic2.exe. Дальше общаемся с ней
 сообщениями окна игры: игра обрабатывает их в своём главном потоке,
@@ -24,7 +24,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 psapi = ctypes.WinDLL("psapi", use_last_error=True)
 
-DLL_PATH = Path(__file__).resolve().parent.parent / "native" / "archolos_hook.dll"
+DLL_PATH = Path(__file__).resolve().parent.parent / "native" / "myrtana_hook.dll"
 
 # SHA-256 файлов Gothic2.exe, на которых проверены адреса движка в DLL.
 # В другом exe адреса могут отличаться, и игра вылетит, поэтому DLL туда не грузим.
@@ -37,7 +37,7 @@ UNSUPPORTED_GAME_TEXT = (
     "Чтобы игра не вылетела, кнопки, которые меняют игру, отключены. Список предметов работает."
 )
 
-# Совпадает с native/archolos_hook.c
+# Совпадает с native/myrtana_hook.c
 BRIDGE_VERSION = 7
 PING_BASE = 0x4D454E00  # «MEN» + версия в младшем байте (у первой DLL там «U»)
 
@@ -179,8 +179,8 @@ def _check_game_exe(hwnd: int) -> None:
         raise UnsupportedGame(UNSUPPORTED_GAME_TEXT)
 
 
-MSG_PING = user32.RegisterWindowMessageW("ArcholosMenu.Ping")
-MSG_COMMAND = user32.RegisterWindowMessageW("ArcholosMenu.Command")
+MSG_PING = user32.RegisterWindowMessageW("MyrtanaMenu.Ping")
+MSG_COMMAND = user32.RegisterWindowMessageW("MyrtanaMenu.Command")
 
 
 def _send(hwnd: int, msg: int, wparam: int = 0, lparam: int = 0, timeout_ms: int = 3000) -> int | None:

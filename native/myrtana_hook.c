@@ -8,9 +8,9 @@
  *
  * Адреса и смещения — из заголовков Union (gothicuef/gothic-api, Gothic_II_Addon).
  *
- * Протокол (совпадает с archolos_menu/game_bridge.py):
- *   сообщение «ArcholosMenu.Ping»    → PING_BASE | BRIDGE_VERSION
- *   сообщение «ArcholosMenu.Command» → wParam = (команда << 24) | аргумент, lParam = значение,
+ * Протокол (совпадает с myrtana_menu/game_bridge.py):
+ *   сообщение «MyrtanaMenu.Ping»    → PING_BASE | BRIDGE_VERSION
+ *   сообщение «MyrtanaMenu.Command» → wParam = (команда << 24) | аргумент, lParam = значение,
  *                                      ответ — значение или один из RESULT_*
  */
 
@@ -528,8 +528,8 @@ static DWORD WINAPI install(LPVOID unused)
     EnumWindows(find_window_cb, (LPARAM)&hwnd);
     if (hwnd == NULL)
         return 1;
-    g_msg_ping = RegisterWindowMessageW(L"ArcholosMenu.Ping");
-    g_msg_command = RegisterWindowMessageW(L"ArcholosMenu.Command");
+    g_msg_ping = RegisterWindowMessageW(L"MyrtanaMenu.Ping");
+    g_msg_command = RegisterWindowMessageW(L"MyrtanaMenu.Command");
     /* Окно игры может быть ANSI: подменяем обработчик той же «ширины»,
        иначе Windows начнёт перекодировать ввод с клавиатуры */
     g_unicode = IsWindowUnicode(hwnd);

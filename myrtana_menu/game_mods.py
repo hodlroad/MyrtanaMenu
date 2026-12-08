@@ -11,11 +11,13 @@
 """
 
 import re
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPTS_FILE = "GOTHIC.DAT"
 LOOSE_SCRIPTS = Path("_work") / "Data" / "Scripts" / "_compiled" / SCRIPTS_FILE
+VDF_HEADER_SIZE = 296
 
 PROFILE_ARCHOLOS = "archolos"
 PROFILE_GOTHIC2 = "gothic2"
@@ -76,7 +78,37 @@ def _vfs():
     return zenkit.Vfs()
 
 
+def _vdf_has_file(archive: Path, name: str) -> bool | None:
+    """Есть ли файл в оглавлении архива VDF. None — формат незнакомый.
+
+    ZenKit при подключении архива читает весь его каталог, а у Архолоса архивы
+    озвучки по 600–900 МБ: на них уходили секунды. Тут читаем только оглавление.
+    Заголовок: комментарий 256 байт, подпись 16 байт, потом число записей, ..., смещение
+    оглавления и размер записи. Запись: имя 64 байта (дополнено пробелами) и служебные поля.
+    """
+    try:
+        with archive.open("rb") as f:
+            header = f.read(VDF_HEADER_SIZE)
+            if len(header) < VDF_HEADER_SIZE or not header[256:272].startswith(b"PSVDSC_V2.00"):
+                return None
+            count, _files, _time, _size, root, entry_size = struct.unpack_from("<6I", header, 272)
+            if entry_size < 64 or count > 1_000_000:
+                return None
+            f.seek(root)
+            catalog = f.read(count * entry_size)
+    except OSError:
+        return None
+    wanted = name.upper().encode("ascii")
+    return any(
+        catalog[i:i + 64].rstrip(b" \0").upper() == wanted
+        for i in range(0, len(catalog) - 63, entry_size)
+    )
+
+
 def _has_scripts(archive: Path) -> bool:
+    found = _vdf_has_file(archive, SCRIPTS_FILE)
+    if found is not None:
+        return found
     vfs = _vfs()
     vfs.mount_disk(str(archive))
     return vfs.find(SCRIPTS_FILE) is not None

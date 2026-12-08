@@ -102,6 +102,30 @@ def find_game_window() -> int | None:
     return found[0] if found else None
 
 
+def find_window_by_title(window_class: str, title_suffix: str) -> int | None:
+    """Окно класса window_class (в том числе спрятанное), у которого заголовок кончается на title_suffix.
+
+    Регистр не учитываем.
+    """
+    found = []
+    suffix = title_suffix.lower()
+
+    def callback(hwnd, _):
+        cls = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, cls, len(cls))
+        if cls.value != window_class:
+            return True
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title, len(title))
+        if title.value.lower().endswith(suffix):
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(callback), 0)
+    return found[0] if found else None
+
+
 GWL_STYLE = -16
 WS_CAPTION = 0x00C00000
 WS_POPUP = 0x80000000
