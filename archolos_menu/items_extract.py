@@ -1,16 +1,19 @@
 """Разбор предметов из скриптов игры (GOTHIC.DAT) в список для меню.
 
-Скрипты лежат в Data/KM_Scripts<язык>.mod. Каждый предмет там описан
+Где лежат скрипты, решает game_mods. Каждый предмет там описан
 как instance класса C_ITEM. Мы выполняем эти описания через ZenKit,
 как это делает сама игра, и забираем название, категорию и характеристики.
 """
 
+import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
+from .game_mods import ScriptsSource, open_scripts
 from .zk_compat import zenkit
-from zenkit import DaedalusDataType, DaedalusInstanceType, DaedalusVm, Vfs
+from zenkit import DaedalusDataType, DaedalusInstanceType, DaedalusVm
 from zenkit.daedalus.item import ItemInstanceConditionSlot, ItemInstanceTextSlot
 from zenkit.daedalus.npc import DamageType
 
@@ -72,26 +75,17 @@ def _has_cyrillic(text: str) -> bool:
     return any("а" <= ch.lower() <= "я" or ch in "ёЁ" for ch in text)
 
 
-def _find_scripts_mod(game_dir: Path) -> Path:
-    """Архив со скриптами. Если языков несколько, берём самый свежий."""
-    candidates = sorted(
-        (game_dir / "Data").glob("KM_Scripts*.mod"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    for mod in candidates:
-        vfs = Vfs()
-        vfs.mount_disk(str(mod))
-        if vfs.find("GOTHIC.DAT") is not None:
-            return mod
-    raise FileNotFoundError("В папке игры не нашёлся архив со скриптами (GOTHIC.DAT)")
-
-
-def source_signature(game_dir: Path) -> dict:
+def source_signature(source: ScriptsSource) -> dict:
     """Отпечаток файлов игры: по нему понимаем, что игра обновилась."""
-    mod = _find_scripts_mod(game_dir)
-    st = mod.stat()
-    return {"file": mod.name, "size": st.st_size, "mtime": int(st.st_mtime)}
+    st = source.file.stat()
+    return {"file": str(source.file), "size": st.st_size, "mtime": int(st.st_mtime)}
+
+
+def cache_file(cache_dir: Path, source: ScriptsSource) -> Path:
+    """У каждой игры и мода свой кэш: номера предметов в них разные."""
+    digest = hashlib.sha1(str(source.file).lower().encode("utf-8")).hexdigest()[:10]
+    stem = re.sub(r"[^\w.-]+", "_", f"{source.game_dir.name}-{source.file.stem}")
+    return cache_dir / f"{stem}-{digest}.json"
 
 
 def _category(main_flag: int, flags: int, symbol: str) -> tuple[str, str]:
@@ -204,11 +198,9 @@ def _item_record(symbol: str, index: int, it) -> dict:
     }
 
 
-def extract_items(game_dir: Path) -> list[dict]:
-    mod = _find_scripts_mod(game_dir)
-    vfs = Vfs()
-    vfs.mount_disk(str(mod))
-    vm = DaedalusVm.load(vfs.find("GOTHIC.DAT"))
+def extract_items(source: ScriptsSource) -> list[dict]:
+    _vfs, scripts = open_scripts(source)
+    vm = DaedalusVm.load(scripts)
     # Внешние функции движка нам не нужны: просто пропускаем их вызовы
     vm.register_external_default(lambda _sym: None)
 
@@ -244,22 +236,23 @@ def extract_items(game_dir: Path) -> list[dict]:
     return items
 
 
-def load_or_build(game_dir: Path, cache_file: Path, log=print) -> list[dict]:
+def load_or_build(source: ScriptsSource, cache_dir: Path, log=print) -> list[dict]:
     """Готовый список из кэша или новый разбор, если игра обновилась."""
-    signature = source_signature(game_dir)
-    if cache_file.exists():
+    signature = source_signature(source)
+    cache = cache_file(cache_dir, source)
+    if cache.exists():
         try:
-            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            data = json.loads(cache.read_text(encoding="utf-8"))
             if data.get("version") == CACHE_VERSION and data.get("source") == signature:
                 return data["items"]
         except (OSError, ValueError, KeyError):
             log("Кэш предметов повреждён, собираю заново")
 
-    log("Разбираю предметы из файлов игры...")
+    log(f"Разбираю предметы: {source.title}...")
     started = time.time()
-    items = extract_items(game_dir)
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(
+    items = extract_items(source)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
         json.dumps({"version": CACHE_VERSION, "source": signature, "items": items}, ensure_ascii=False),
         encoding="utf-8",
     )

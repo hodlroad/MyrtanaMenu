@@ -15,6 +15,7 @@ import struct
 from ctypes import wintypes
 from pathlib import Path
 
+from .game_mods import PROFILE_ARCHOLOS, PROFILE_GOTHIC2
 from .game_window import GameNotFound, find_game_window, game_exe_path
 
 log = logging.getLogger(__name__)
@@ -27,16 +28,17 @@ DLL_PATH = Path(__file__).resolve().parent.parent / "native" / "archolos_hook.dl
 
 # SHA-256 файлов Gothic2.exe, на которых проверены адреса движка в DLL.
 # В другом exe адреса могут отличаться, и игра вылетит, поэтому DLL туда не грузим.
+# Этот же exe стоит у Архолоса из Steam и в сборках Готики 2 с Union.
 KNOWN_GAME_EXE = {
-    "0655b4811e008a353ce372fde463ef00b6101f3e89be850e2f14980140447c7f": "Steam, Gothic II 2.6 (fix)",
+    "0655b4811e008a353ce372fde463ef00b6101f3e89be850e2f14980140447c7f": "Gothic II 2.6 (fix)",
 }
 UNSUPPORTED_GAME_TEXT = (
-    "Эта версия игры не проверена. Меню проверено на Архолосе из Steam (Gothic II 2.6 fix). "
+    "Эта версия игры не проверена. Меню проверено на Gothic II 2.6 fix (Архолос из Steam и Готика 2). "
     "Чтобы игра не вылетела, кнопки, которые меняют игру, отключены. Список предметов работает."
 )
 
 # Совпадает с native/archolos_hook.c
-BRIDGE_VERSION = 6
+BRIDGE_VERSION = 7
 PING_BASE = 0x4D454E00  # «MEN» + версия в младшем байте (у первой DLL там «U»)
 
 CMD_HERO_IN_WORLD = 1
@@ -67,18 +69,31 @@ CMD_SET_EXTRACTION = 25
 CMD_GET_MARVIN = 26
 CMD_SET_MARVIN = 27
 
-# Номера соответствуют таблице ремёсел в DLL.
-RUNE_MAGIC_CRAFT = 3
-CRAFTS = (
-    (0, "Алхимия"),
-    (1, "Кузнечное дело"),
-    (2, "Трофеи"),
-    (RUNE_MAGIC_CRAFT, "Магия рун"),
-    (4, "Свитки"),
-    (5, "Готовка"),
-    (6, "Поиск огоньком"),
-    (7, "Лучное дело"),
-)
+# Профили игр: номер уходит в DLL вместе с номером ремесла.
+# Номера ремёсел соответствуют таблицам archolos_crafts и gothic2_crafts в DLL.
+PROFILE_IDS = {PROFILE_ARCHOLOS: 0, PROFILE_GOTHIC2: 1}
+CRAFTS = {
+    PROFILE_ARCHOLOS: (
+        (0, "Алхимия"),
+        (1, "Кузнечное дело"),
+        (2, "Трофеи"),
+        (3, "Магия рун"),
+        (4, "Свитки"),
+        (5, "Готовка"),
+        (6, "Поиск огоньком"),
+        (7, "Лучное дело"),
+    ),
+    PROFILE_GOTHIC2: (
+        (0, "Алхимия"),
+        (1, "Кузнечное дело"),
+        (2, "Трофеи"),
+        (3, "Руны"),
+        (4, "Поиск огоньком"),
+        (5, "Язык зодчих"),
+    ),
+}
+# В Архолосе руны не создаются: ремесло «Магия рун» — это IV круг магии
+MAGIC_CIRCLE_CRAFT = {PROFILE_ARCHOLOS: 3}
 MAX_AMOUNT = 100_000
 MIN_SPEED = 50
 MAX_SPEED = 300
@@ -261,7 +276,7 @@ def connect() -> int:
     """Окно игры с подключённой DLL. Подгружает DLL, если её там ещё нет."""
     hwnd = find_game_window()
     if hwnd is None:
-        raise GameNotFound("Игра не запущена. Запустите Архолос и загрузите сохранение")
+        raise GameNotFound("Игра не запущена. Запустите игру и загрузите сохранение")
     if _dll_ready(hwnd):
         return hwnd
     _check_game_exe(hwnd)
@@ -312,12 +327,16 @@ def heal() -> None:
     command(CMD_HEAL)
 
 
-def craft_learned(craft: int) -> bool:
-    return command(CMD_GET_CRAFT_LEARNED, craft) == 1
+def _craft_arg(profile: str, craft: int) -> int:
+    return PROFILE_IDS[profile] << 8 | craft
 
 
-def learn_craft(craft: int) -> None:
-    command(CMD_LEARN_CRAFT, craft)
+def craft_learned(profile: str, craft: int) -> bool:
+    return command(CMD_GET_CRAFT_LEARNED, _craft_arg(profile, craft)) == 1
+
+
+def learn_craft(profile: str, craft: int) -> None:
+    command(CMD_LEARN_CRAFT, _craft_arg(profile, craft))
 
 
 def add_experience(amount: int) -> None:

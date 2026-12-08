@@ -39,12 +39,49 @@ def _process_name(pid: int) -> str:
     return os.path.basename(_process_path(pid)).lower()
 
 
-def game_exe_path(hwnd: int) -> Path | None:
-    """Путь к Gothic2.exe, которому принадлежит окно игры."""
+def window_pid(hwnd: int) -> int:
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    path = _process_path(pid.value)
+    return pid.value
+
+
+def game_exe_path(hwnd: int) -> Path | None:
+    """Путь к Gothic2.exe, которому принадлежит окно игры."""
+    path = _process_path(window_pid(hwnd))
     return Path(path) if path else None
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+
+
+PROCESS_COMMAND_LINE_INFORMATION = 60
+STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+ntdll = ctypes.WinDLL("ntdll")
+ntdll.NtQueryInformationProcess.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
+                                            ctypes.POINTER(wintypes.ULONG))
+ntdll.NtQueryInformationProcess.restype = ctypes.c_ulong
+
+
+def process_command_line(pid: int) -> str | None:
+    """Командная строка процесса. По ней видно, какой мод выбран в стартере (-game:имя.ini)."""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        size = wintypes.ULONG(0)
+        status = ntdll.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, None, 0,
+                                                 ctypes.byref(size))
+        if status != STATUS_INFO_LENGTH_MISMATCH or not size.value:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if ntdll.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, buf, size,
+                                           ctypes.byref(size)):
+            return None
+        text = _UnicodeString.from_buffer(buf)
+        return ctypes.wstring_at(text.Buffer, text.Length // 2) if text.Buffer else ""
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def find_game_window() -> int | None:

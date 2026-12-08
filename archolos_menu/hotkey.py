@@ -19,6 +19,8 @@ WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
 LLKHF_INJECTED = 0x10
+WM_TIMER = 0x0113
+REHOOK_MS = 1000  # как часто переставлять хук, чтобы стоять в очереди первыми
 
 # Виртуальные коды клавиш, которые можно указать в настройках
 VK_CODES = {f"F{i}": 0x6F + i for i in range(1, 13)}
@@ -42,6 +44,9 @@ user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wintypes.HINSTANCE,
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
 user32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 user32.CallNextHookEx.restype = LRESULT
+user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
+user32.SetTimer.argtypes = (wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p)
+user32.SetTimer.restype = ctypes.c_size_t
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
 
@@ -73,15 +78,27 @@ def start_hotkey_thread(key_name: str, on_press) -> bool:
                     return 1
             return user32.CallNextHookEx(hook_ref[0], n_code, w_param, l_param)
 
-        hook_ref[0] = user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, kernel32.GetModuleHandleW(None), 0)
+        module = kernel32.GetModuleHandleW(None)
+        hook_ref[0] = user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, module, 0)
         ok[0] = bool(hook_ref[0])
         if not ok[0]:
             log.error("Не удалось поставить хук клавиатуры, код %s", ctypes.get_last_error())
         started.set()
         if not ok[0]:
             return
+        # DirectInput игры ставит свой хук при каждом возврате фокуса, а Windows
+        # спрашивает последний поставленный хук первым. Тогда игра видит клавишу
+        # раньше нас (в Marvin F6 включает свободную камеру). Поэтому периодически
+        # переставляем свой хук, чтобы снова стоять первыми.
+        user32.SetTimer(None, 0, REHOOK_MS, None)
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_TIMER:
+                fresh = user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, module, 0)
+                if fresh:
+                    user32.UnhookWindowsHookEx(hook_ref[0])
+                    hook_ref[0] = fresh
+                continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 

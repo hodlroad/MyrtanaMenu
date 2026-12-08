@@ -1,10 +1,12 @@
-"""Поиск установленной игры: по запущенному процессу или через Steam."""
+"""Поиск установленной игры: по запущенному процессу или Архолоса через Steam."""
 
 import re
 import winreg
+from dataclasses import dataclass
 from pathlib import Path
 
-from .game_window import find_game_window, game_exe_path
+from .game_mods import mod_from_command_line
+from .game_window import find_game_window, game_exe_path, process_command_line, window_pid
 
 STEAM_APP_ID = "1467450"
 GAME_DIR_NAME = "TheChroniclesOfMyrtana"
@@ -39,7 +41,7 @@ def _steam_libraries(steam_root: Path) -> list[Path]:
 
 
 def find_game_dir() -> Path | None:
-    """Папка игры или None, если Steam-версию не нашли."""
+    """Папка Архолоса из Steam или None, если не нашли."""
     root = _steam_root()
     if root is None:
         return None
@@ -50,15 +52,32 @@ def find_game_dir() -> Path | None:
     return None
 
 
-def find_running_game_dir() -> Path | None:
-    """Папка запущенной игры: подходит для любой установки, не только из Steam."""
+@dataclass(frozen=True)
+class RunningGame:
+    pid: int
+    game_dir: Path
+    command_line: str
+    mod_ini: str | None   # мод из стартера (-game:имя.ini), None — без мода
+
+
+def find_running_game() -> RunningGame | None:
+    """Запущенная игра: папка и мод. Подходит для любой установки, не только из Steam.
+
+    None — игра не запущена или про неё ничего не узнать (например, запущена от администратора).
+    """
     hwnd = find_game_window()
-    exe = game_exe_path(hwnd) if hwnd else None
-    if exe is None:
+    if hwnd is None:
+        return None
+    pid = window_pid(hwnd)
+    exe = game_exe_path(hwnd)
+    command_line = process_command_line(pid)
+    if exe is None or command_line is None:
         return None
     # Gothic2.exe лежит в System, папка игры уровнем выше
-    candidate = exe.parent.parent
-    return candidate if is_game_dir(candidate) else None
+    game_dir = exe.parent.parent
+    if not is_game_dir(game_dir):
+        return None
+    return RunningGame(pid, game_dir, command_line, mod_from_command_line(command_line))
 
 
 def is_game_dir(path: Path) -> bool:

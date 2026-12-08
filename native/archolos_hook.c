@@ -17,7 +17,7 @@
 #include <windows.h>
 
 /* Меняй при любом изменении протокола: меню сверяет версию у загруженной DLL */
-#define BRIDGE_VERSION  6
+#define BRIDGE_VERSION  7
 #define PING_BASE       0x4D454E00  /* «MEN» + версия */
 
 /* Глобальные переменные движка */
@@ -89,7 +89,7 @@ enum {
     CMD_GET_GODMODE,
     CMD_SET_GODMODE,
     CMD_HEAL,
-    CMD_GET_CRAFT_LEARNED,
+    CMD_GET_CRAFT_LEARNED,  /* аргумент — (профиль << 8) | номер ремесла */
     CMD_LEARN_CRAFT,
     CMD_ADD_XP,
     CMD_GET_TIME,
@@ -144,30 +144,55 @@ typedef struct {
 typedef ScriptSymbol *(__fastcall *GetScriptSymbolFn)(void *self, void *unused, const DWORD *name);
 typedef int (__fastcall *GetScriptIndexFn)(void *self, void *unused, const DWORD *name);
 
+#define MAX_CRAFT_TALENTS 2
+
 typedef struct {
-    const char *symbol;
-    int slots;
+    const char *symbol;     /* массив рецептов в скриптах или NULL */
+    int slots;              /* ожидаемый размер массива; 0 — какой есть в скриптах */
     int first;
-    int last;
-    int talent;
+    int last;               /* -1 — до конца массива */
+    int talent;             /* номер навыка или 0 */
+    /* Константы NPC_TALENT_*: номер навыка берём из скриптов, в модах он разный */
+    const char *talent_names[MAX_CRAFT_TALENTS];
     int level;
     BOOL binary_level;
+    int skip[2];            /* служебные ячейки без рецептов, -1 — нет */
 } Craft;
 
-/* Порядок совпадает с CRAFTS в game_bridge.py. Границы взяты из скриптов Архолоса. */
-static const Craft crafts[] = {
-    {"PLAYER_TALENT_ALCHEMY",          34,  0, 33, 15, 3, FALSE},
-    {"PLAYER_TALENT_SMITH",           100,  0, 70, 13, 3, FALSE},
-    {"PLAYER_TALENT_TAKEANIMALTROPHY",  20,  0, 17, 16, 1, FALSE},
+#define NO_SKIP {-1, -1}
+
+/* Порядок совпадает с CRAFTS["archolos"] в game_bridge.py. Границы взяты из скриптов Архолоса. */
+static const Craft archolos_crafts[] = {
+    {"PLAYER_TALENT_ALCHEMY",          34,  0, 33, 15, {NULL}, 3, FALSE, {11, 12}},
+    {"PLAYER_TALENT_SMITH",           100,  0, 70, 13, {NULL}, 3, FALSE, NO_SKIP},
+    {"PLAYER_TALENT_TAKEANIMALTROPHY",  20,  0, 17, 16, {NULL}, 1, FALSE, {16, -1}},
     /* В Архолосе руны не создаются. Доступ к ним даёт четвёртый круг магии. */
-    {NULL,                             0,  0, -1,  7, 4, FALSE},
+    {NULL,                             0,  0, -1,  7, {NULL}, 4, FALSE, NO_SKIP},
     /* Стол писца проверяет навык 21 и наличие исходного свитка. */
-    {NULL,                             0,  0, -1, 21, 1, TRUE},
-    {"PLAYER_TALENT_COOKING",          63,  0, 62,  0, 0, FALSE},
-    {"PLAYER_TALENT_WISPDETECTOR",      7,  0,  6,  0, 0, FALSE},
+    {NULL,                             0,  0, -1, 21, {NULL}, 1, TRUE, NO_SKIP},
+    {"PLAYER_TALENT_COOKING",          63,  0, 62,  0, {NULL}, 0, FALSE, NO_SKIP},
+    {"PLAYER_TALENT_WISPDETECTOR",      7,  0,  6,  0, {NULL}, 0, FALSE, NO_SKIP},
     /* Рецепты луков и арбалетов находятся в том же массиве, что кузнечные. */
-    {"PLAYER_TALENT_SMITH",           100, 71, 97, 19, 3, FALSE},
+    {"PLAYER_TALENT_SMITH",           100, 71, 97, 19, {NULL}, 3, FALSE, NO_SKIP},
 };
+
+/* Готика 2 и её моды на том же exe. Порядок совпадает с CRAFTS["gothic2"] в game_bridge.py.
+   Скрипты учителей ставят навык 1 и отмечают рецепты в массиве. Размер массивов
+   в модах разный, поэтому берём его из скриптов. Ячейки, которые скрипты не читают,
+   ни на что не влияют. */
+static const Craft gothic2_crafts[] = {
+    {"PLAYER_TALENT_ALCHEMY",          0, 0, -1, 0, {"NPC_TALENT_ALCHEMY"}, 1, FALSE, NO_SKIP},
+    {"PLAYER_TALENT_SMITH",            0, 0, -1, 0, {"NPC_TALENT_SMITH"}, 1, FALSE, NO_SKIP},
+    /* В неофициальном обновлении шкуры — отдельный навык, рецепты в том же массиве */
+    {"PLAYER_TALENT_TAKEANIMALTROPHY", 0, 0, -1, 0,
+     {"NPC_TALENT_TAKEANIMALTROPHY", "NPC_TALENT_TAKEANIMALFUR"}, 1, FALSE, NO_SKIP},
+    {"PLAYER_TALENT_RUNES",            0, 0, -1, 0, {"NPC_TALENT_RUNES"}, 1, FALSE, NO_SKIP},
+    {"PLAYER_TALENT_WISPDETECTOR",     0, 0, -1, 0, {"NPC_TALENT_WISPDETECTOR"}, 1, FALSE, NO_SKIP},
+    {"PLAYER_TALENT_FOREIGNLANGUAGE",  0, 0, -1, 0, {"NPC_TALENT_FOREIGNLANGUAGE"}, 1, FALSE, NO_SKIP},
+};
+
+/* Номер профиля приходит в битах 8–15 аргумента команды ремёсел */
+enum { PROFILE_ARCHOLOS = 0, PROFILE_GOTHIC2 = 1 };
 
 static WNDPROC g_old_proc;
 static BOOL g_unicode;
@@ -204,36 +229,82 @@ static LRESULT extraction_skill(BOOL set, int value)
     return set && actual != value ? RESULT_SCRIPT : actual;
 }
 
-static LRESULT craft_status(void *hero, int id, BOOL learn)
+/* Значение целочисленной константы скриптов, например NPC_TALENT_SMITH. -1 — нет такой */
+static int script_int_constant(const char *identifier)
 {
-    if (id < 0 || id >= (int)ARRAYSIZE(crafts))
+    ScriptSymbol *symbol = find_script_symbol(identifier, NULL);
+    if (symbol == NULL || (symbol->metadata & 0xFFFF) != ((SCRIPT_TYPE_INT << 12) | 1))
+        return -1;
+    int value;
+    ((GetScriptIntFn)ADDR_GET_SCRIPT_INT)(symbol, NULL, &value, 0);
+    return value;
+}
+
+/* Навык ремесла: проверить и, если просят, выставить нужный уровень */
+static BOOL craft_talent_learned(void *hero, const Craft *craft, int talent, BOOL learn, BOOL *failed)
+{
+    int level = CALL_INT_I(ADDR_GET_TALENT_SKILL, hero, talent);
+    BOOL learned = craft->binary_level ? level == craft->level : level >= craft->level;
+    if (learn && !learned) {
+        CALL_VOID_II(ADDR_SET_TALENT_SKILL, hero, talent, craft->level);
+        level = CALL_INT_I(ADDR_GET_TALENT_SKILL, hero, talent);
+        learned = craft->binary_level ? level == craft->level : level >= craft->level;
+        if (!learned)
+            *failed = TRUE;
+    }
+    return learned;
+}
+
+static LRESULT craft_status(void *hero, int profile, int id, BOOL learn)
+{
+    const Craft *table;
+    int count;
+    if (profile == PROFILE_ARCHOLOS) {
+        table = archolos_crafts;
+        count = ARRAYSIZE(archolos_crafts);
+    } else if (profile == PROFILE_GOTHIC2) {
+        table = gothic2_crafts;
+        count = ARRAYSIZE(gothic2_crafts);
+    } else {
         return RESULT_BAD_ARGS;
-    const Craft *craft = &crafts[id];
+    }
+    if (id < 0 || id >= count)
+        return RESULT_BAD_ARGS;
+    const Craft *craft = &table[id];
+
     ScriptSymbol *recipes = NULL;
+    int last = craft->last;
     if (craft->symbol != NULL) {
         recipes = find_script_symbol(craft->symbol, NULL);
-        if (recipes == NULL ||
-            (recipes->metadata & 0xFFFF) != ((SCRIPT_TYPE_INT << 12) | craft->slots) ||
-            recipes->values == NULL)
+        if (recipes == NULL || recipes->values == NULL)
             return RESULT_BAD_CRAFT;
+        int type = (recipes->metadata >> 12) & 0xF;
+        int size = recipes->metadata & 0xFFF;
+        if (type != SCRIPT_TYPE_INT || size <= 0 || (craft->slots != 0 && size != craft->slots))
+            return RESULT_BAD_CRAFT;
+        if (last < 0 || last >= size)
+            last = size - 1;
     }
 
     BOOL learned = TRUE;
-    if (craft->talent) {
-        int level = CALL_INT_I(ADDR_GET_TALENT_SKILL, hero, craft->talent);
-        learned = craft->binary_level ? level == craft->level : level >= craft->level;
-        if (learn && !learned) {
-            CALL_VOID_II(ADDR_SET_TALENT_SKILL, hero, craft->talent, craft->level);
-            level = CALL_INT_I(ADDR_GET_TALENT_SKILL, hero, craft->talent);
-            learned = craft->binary_level ? level == craft->level : level >= craft->level;
-            if (!learned)
-                return RESULT_BAD_CRAFT;
-        }
+    BOOL failed = FALSE;
+    if (craft->talent)
+        learned = craft_talent_learned(hero, craft, craft->talent, learn, &failed);
+    BOOL has_talent = craft->talent != 0;
+    for (int i = 0; i < MAX_CRAFT_TALENTS && craft->talent_names[i] != NULL; ++i) {
+        int talent = script_int_constant(craft->talent_names[i]);
+        /* Второго навыка может не быть: он есть не во всех модах */
+        if (talent <= 0)
+            continue;
+        has_talent = TRUE;
+        learned = craft_talent_learned(hero, craft, talent, learn, &failed) && learned;
     }
+    if (failed || (craft->talent_names[0] != NULL && !has_talent))
+        return RESULT_BAD_CRAFT;
 
-    for (int slot = craft->first; recipes != NULL && slot <= craft->last; ++slot) {
+    for (int slot = craft->first; recipes != NULL && slot <= last; ++slot) {
         /* Не меняем служебные ячейки без рецептов или трофеев. */
-        if ((id == 0 && (slot == 11 || slot == 12)) || (id == 2 && slot == 16))
+        if (slot == craft->skip[0] || slot == craft->skip[1])
             continue;
         if (learn && recipes->values[slot] != 1)
             CALL_VOID_II(ADDR_SET_SCRIPT_INT, recipes, 1, slot);
@@ -372,7 +443,7 @@ static LRESULT run_command(int cmd, int arg, int value)
 
     case CMD_GET_CRAFT_LEARNED:
     case CMD_LEARN_CRAFT:
-        return craft_status(hero, arg, cmd == CMD_LEARN_CRAFT);
+        return craft_status(hero, (arg >> 8) & 0xFF, arg & 0xFF, cmd == CMD_LEARN_CRAFT);
 
     case CMD_ADD_XP: {
         if (value <= 0 || value > MAX_QUANTITY)

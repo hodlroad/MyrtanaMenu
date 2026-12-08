@@ -1,4 +1,4 @@
-"""Окно чит-меню для «Хроник Миртаны: Архолос»."""
+"""Окно чит-меню для «Хроник Миртаны: Архолос» и Готики 2 с модами."""
 
 import ctypes
 import json
@@ -14,7 +14,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import REPO_URL, __version__, game_bridge, game_window, theme
-from .game_paths import find_game_dir, find_running_game_dir, is_game_dir
+from .game_mods import ScriptsSource, find_scripts
+from .game_paths import find_game_dir, find_running_game, is_game_dir
 from .hotkey import start_hotkey_thread
 from .theme import COLORS as C
 
@@ -27,7 +28,10 @@ if getattr(sys, "frozen", False):
 else:
     DATA_DIR = PROJECT_DIR / "data"
 SETTINGS_FILE = DATA_DIR / "settings.json"
-ITEMS_CACHE = DATA_DIR / "items.json"
+# Свой кэш предметов на каждую игру и мод
+ITEMS_CACHE_DIR = DATA_DIR / "items"
+# Кэш версии 1.0.0, когда игра была одна. Его заменил ITEMS_CACHE_DIR
+OLD_ITEMS_CACHE = DATA_DIR / "items.json"
 LOG_FILE = DATA_DIR / "menu.log"
 ICON_FILE = PROJECT_DIR / "assets" / "icon.ico"
 # Свой идентификатор, чтобы панель задач не группировала меню с другими окнами Python
@@ -37,8 +41,11 @@ log = logging.getLogger("archolos_menu")
 
 DEFAULT_SETTINGS = {
     "game_dir": "",
+    # ini мода из стартера, с которым игра запускалась в прошлый раз
+    "game_mod": "",
     "hotkey": "F6",
 }
+MENU_TITLE = "чит-меню"
 # Настройки набора с клавиатуры: он заменён на DLL, ключи убираем из старых settings.json
 OBSOLETE_SETTINGS = ("key_hold", "settle_delay", "status_key")
 
@@ -275,16 +282,23 @@ HERO_FIELDS = [
 ]
 
 HERO_SKILL_LIMITS = {"mage": 4, "picklock": 3, "pickpocket": 3, "extraction": 100}
+# Поля, которых может не быть в скриптах: добыча есть в Архолосе и «Ночи Ворона», но не в классике
+OPTIONAL_HERO_FIELDS = {"extraction"}
 
 
 class HeroTab:
     """Вкладка с характеристиками и навыками героя (через DLL)."""
 
-    def __init__(self, parent, app):
+    def __init__(self, parent, app, profile: str):
         self.app = app
-        self.loaded: dict[str, int] = {}
+        self.profile = profile
+        self.crafts = gb.CRAFTS[profile]
+        self.circle_craft = gb.MAGIC_CIRCLE_CRAFT.get(profile)
+        # None — поле недоступно в этой игре
+        self.loaded: dict[str, int | None] = {}
         self.vars: dict[str, tk.Variable] = {}
-        self.craft_status = {craft: tk.StringVar(value="—") for craft, _ in gb.CRAFTS}
+        self.fields: dict[str, ttk.Widget] = {}
+        self.craft_status = {craft: tk.StringVar(value="—") for craft, _ in self.crafts}
         self.xp_var = tk.StringVar(value="100")
         self.frame = ttk.Frame(parent, padding=(4, 0))
 
@@ -307,7 +321,7 @@ class HeroTab:
             )
             if kind == "flag":
                 var = tk.BooleanVar(value=False)
-                ttk.Checkbutton(grid, variable=var, text="выучено").grid(row=r, column=column + 1, sticky="w")
+                field = ttk.Checkbutton(grid, variable=var, text="выучено")
             else:
                 var = tk.StringVar(value="—")
                 if key in HERO_SKILL_LIMITS:
@@ -315,8 +329,9 @@ class HeroTab:
                 else:
                     state = "readonly" if kind == "readonly" else "normal"
                     field = ttk.Entry(grid, textvariable=var, width=7, state=state)
-                field.grid(row=r, column=column + 1, sticky="w")
+            field.grid(row=r, column=column + 1, sticky="w")
             self.vars[key] = var
+            self.fields[key] = field
 
         buttons = ttk.Frame(self.attributes_frame)
         buttons.pack(anchor="nw", pady=(8, 4))
@@ -328,11 +343,11 @@ class HeroTab:
         ttk.Label(crafts, text="Ремёсла", foreground=C["gold"]).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 4),
         )
-        for i, (craft, title) in enumerate(gb.CRAFTS):
+        for i, (craft, title) in enumerate(self.crafts):
             row, column = i % 4 + 1, (i // 4) * 3
             ttk.Label(crafts, text=title).grid(row=row, column=column, sticky="w",
                                              padx=(6 if column else 0, 4))
-            button_title = "IV круг" if craft == gb.RUNE_MAGIC_CRAFT else "Выучить всё"
+            button_title = "IV круг" if craft == self.circle_craft else "Выучить всё"
             ttk.Button(crafts, text=button_title, command=lambda craft=craft, title=title: self.learn_craft(craft, title)
                        ).grid(row=row, column=column + 1, sticky="w")
             ttk.Label(crafts, textvariable=self.craft_status[craft], style="Muted.TLabel").grid(
@@ -349,20 +364,33 @@ class HeroTab:
 
     def refresh_on_show(self) -> None:
         for key, _title, kind, _get, _set in HERO_FIELDS:
-            if key not in self.loaded or kind == "readonly":
+            if self.loaded.get(key) is None or kind == "readonly":
                 continue
             saved = bool(self.loaded[key]) if kind == "flag" else str(self.loaded[key])
             if self.vars[key].get() != saved:
                 return
         self.load()
 
+    @staticmethod
+    def _read_values() -> dict[str, int | None]:
+        values = {}
+        for key, _title, _kind, get, _set in HERO_FIELDS:
+            try:
+                values[key] = get()
+            except gb.BridgeError:
+                if key not in OPTIONAL_HERO_FIELDS:
+                    raise
+                values[key] = None
+        return values
+
     def load(self) -> None:
         def action():
-            values = {key: get() for key, _t, _k, get, _s in HERO_FIELDS}
+            self.app.check_scripts()
+            values = self._read_values()
             statuses = {}
-            for craft, _ in gb.CRAFTS:
+            for craft, _ in self.crafts:
                 try:
-                    statuses[craft] = "Выучено" if gb.craft_learned(craft) else "Не всё"
+                    statuses[craft] = "Выучено" if gb.craft_learned(self.profile, craft) else "Не всё"
                 except gb.BridgeError:
                     statuses[craft] = "Недоступно"
 
@@ -378,8 +406,9 @@ class HeroTab:
 
     def learn_craft(self, craft: int, title: str) -> None:
         def action():
-            gb.learn_craft(craft)
-            if craft == gb.RUNE_MAGIC_CRAFT:
+            self.app.check_scripts()
+            gb.learn_craft(self.profile, craft)
+            if craft == self.circle_craft:
                 circle = gb.get_talent_skill(gb.TALENT_MAGE)
                 self.app.ui_queue.put(lambda: self._show_magic_circle(circle))
             self.app.ui_queue.put(lambda: self.craft_status[craft].set("Выучено"))
@@ -418,13 +447,21 @@ class HeroTab:
         self.vars["level"].set(str(level))
         self.loaded.update(level=level, lp=lp)
 
-    def _show(self, values: dict[str, int]) -> None:
+    def _show(self, values: dict[str, int | None]) -> None:
         self.loaded = values
-        self.craft_status[gb.RUNE_MAGIC_CRAFT].set(
-            "Выучено" if values["mage"] >= HERO_SKILL_LIMITS["mage"] else "Не всё",
-        )
+        if self.circle_craft is not None:
+            self.craft_status[self.circle_craft].set(
+                "Выучено" if values["mage"] >= HERO_SKILL_LIMITS["mage"] else "Не всё",
+            )
         for key, _t, kind, _g, _s in HERO_FIELDS:
-            self.vars[key].set(bool(values[key]) if kind == "flag" else str(values[key]))
+            value = values[key]
+            if value is None:
+                self.vars[key].set(False if kind == "flag" else "нет")
+                self.fields[key].state(["disabled"])
+                continue
+            if kind != "readonly":
+                self.fields[key].state(["!disabled"])
+            self.vars[key].set(bool(value) if kind == "flag" else str(value))
 
     def apply(self) -> None:
         if not self.loaded:
@@ -432,7 +469,7 @@ class HeroTab:
             return
         changes = []
         for key, title, kind, _get, set_value in HERO_FIELDS:
-            if kind == "readonly":
+            if kind == "readonly" or self.loaded[key] is None:
                 continue
             if kind == "flag":
                 value = int(bool(self.vars[key].get()))
@@ -458,7 +495,7 @@ class HeroTab:
         def action():
             for _title, set_value, value in changes:
                 set_value(value)
-            values = {key: get() for key, _t, _k, get, _s in HERO_FIELDS}
+            values = self._read_values()
             self.app.ui_queue.put(lambda: self._show(values))
             return "Применено: " + ", ".join(f"{t} {v}" for t, _s, v in changes)
 
@@ -556,8 +593,12 @@ class CheatMenuApp:
         self.items_by_id: dict[str, dict] = {}
         self.collections: dict[str, ItemTab] = {}
         self.count_after: str | None = None
+        # Скрипты, из которых собран список предметов
+        self.source: ScriptsSource | None = None
+        # Скрипты запущенной игры по (pid, командная строка): искать их каждый раз долго
+        self._running_sources: dict[tuple[int, str], ScriptsSource] = {}
 
-        root.title("Архолос — чит-меню")
+        root.title(MENU_TITLE.capitalize())
         root.geometry("1060x700")
         root.minsize(860, 560)
         root.attributes("-topmost", True)
@@ -592,8 +633,9 @@ class CheatMenuApp:
     def _build_header(self) -> None:
         header = tk.Frame(self.root, background=C["field"])
         header.pack(fill="x", side="top")
-        tk.Label(header, text="Архолос — чит-меню", font="MenuTitle", background=C["field"],
-                 foreground=C["gold"], padx=14, pady=8).pack(side="left")
+        self.title_label = tk.Label(header, text=MENU_TITLE.capitalize(), font="MenuTitle",
+                                    background=C["field"], foreground=C["gold"], padx=14, pady=8)
+        self.title_label.pack(side="left")
         tk.Label(header, text=f"v{__version__}", font="MenuSmall", background=C["field"],
                  foreground=C["dim"]).pack(side="left")
         # Ссылка на страницу проекта: там новые версии и инструкция
@@ -690,21 +732,65 @@ class CheatMenuApp:
             self.show_details(self.selected_item())
 
     def _load_items(self) -> None:
-        from .items_extract import load_or_build
-
-        game_dir = self._resolve_game_dir()
-        if game_dir is None:
+        OLD_ITEMS_CACHE.unlink(missing_ok=True)
+        try:
+            source = self._resolve_source()
+        except (OSError, ValueError, gb.BridgeError) as exc:
+            log.exception("Не удалось найти скрипты игры")
+            messagebox.showerror("Ошибка", f"Не удалось найти скрипты игры:\n{exc}")
+            self.status_var.set("Ошибка: не найдены скрипты игры")
+            return
+        if source is None:
             self.status_var.set("Папка игры не выбрана")
             return
+        self.load_source(source)
+
+    def load_source(self, source: ScriptsSource) -> None:
+        """Список предметов из скриптов source. Вызывается и при смене мода в запущенной игре."""
+        from .items_extract import load_or_build
+
+        def progress(message: str) -> None:
+            self.status_var.set(message)
+            self.root.update_idletasks()
+
         try:
-            items = load_or_build(game_dir, ITEMS_CACHE, log=lambda m: self.status_var.set(m))
+            items = load_or_build(source, ITEMS_CACHE_DIR, log=progress)
         except Exception as exc:  # показываем человеку, а не падаем молча
+            log.exception("Не удалось разобрать предметы: %s", source.file)
             messagebox.showerror("Ошибка", f"Не удалось прочитать предметы из игры:\n{exc}")
             self.status_var.set("Ошибка разбора предметов")
             return
 
+        previous = self.source
+        self.source = source
+        log.info("Скрипты: %s (%s, мод %s)", source.file, source.profile, source.mod_ini or "нет")
+        self.settings.update(game_dir=str(source.game_dir), game_mod=source.mod_ini or "")
+        try:
+            save_settings(self.settings)
+        except OSError:
+            log.exception("Не удалось сохранить настройки")
+        title = f"{source.title} — {MENU_TITLE}"
+        self.root.title(title)
+        self.title_label.configure(text=title)
+
         self.items_by_id = {i["id"]: i for i in items}
-        self.hero_tab = HeroTab(self.page_holder, self)
+        if previous is None:
+            self._build_pages(items)
+        else:
+            for tab in self.tabs:
+                tab.set_items([i for i in items if i["tab"] == tab.tab_key])
+            for key, tab in self.collections.items():
+                tab.set_items([self.items_by_id[item] for item in self.collection_ids(key)])
+            if previous.profile != source.profile:
+                self._rebuild_hero_tab()
+        self.refresh_tabs()
+        if previous is not None and self.current_tab() is not None:
+            self.show_details(self.selected_item())
+        visible = sum(1 for i in items if not i["hidden"])
+        self.status_var.set(f"{source.title}: предметов {visible}. {self.hotkey_note}")
+
+    def _build_pages(self, items: list[dict]) -> None:
+        self.hero_tab = HeroTab(self.page_holder, self, self.source.profile)
         self.pages[HERO_PAGE] = self.hero_tab.frame
         self.sidebar.add(HERO_PAGE, "Герой")
         self.world_tab = WorldTab(self.page_holder, self)
@@ -723,29 +809,79 @@ class CheatMenuApp:
             self.pages[key] = tab.frame
             self.sidebar.add(key, title, color=C["quest"] if key == "quest" else None)
             self.tabs.append(tab)
-        self.refresh_tabs()
         # Герой стоит первым, но открываем список предметов
         self.show_page(self.tabs[0].tab_key)
-        visible = sum(1 for i in items if not i["hidden"])
-        self.status_var.set(f"Предметов: {visible}. {self.hotkey_note}")
 
-    def _resolve_game_dir(self) -> Path | None:
-        saved = self.settings.get("game_dir")
-        if saved and is_game_dir(Path(saved)):
-            return Path(saved)
-        found = find_running_game_dir() or find_game_dir()
+    def _rebuild_hero_tab(self) -> None:
+        """У другой игры другие ремёсла: вкладку «Герой» собираем заново."""
+        old = self.hero_tab
+        self.hero_tab = HeroTab(self.page_holder, self, self.source.profile)
+        self.pages[HERO_PAGE] = self.hero_tab.frame
+        if self.current_page == HERO_PAGE:
+            old.frame.pack_forget()
+            self.hero_tab.frame.pack(fill="both", expand=True)
+            self.hero_tab.load()
+        old.frame.destroy()
+
+    def _resolve_source(self) -> ScriptsSource | None:
+        """Скрипты для списка предметов: запущенной игры, прошлого запуска или найденного Архолоса."""
+        running = self.running_source()
+        if running is not None:
+            return running
+        saved = Path(self.settings.get("game_dir") or ".")
+        if self.settings.get("game_dir") and is_game_dir(saved):
+            mod = self.settings.get("game_mod") or None
+            if mod and not (saved / "System" / mod).is_file():
+                mod = None
+            return find_scripts(saved, mod)
+        found = find_game_dir()
         if found is None:
             messagebox.showinfo(
                 "Папка игры",
-                "Не удалось найти Архолос. Укажите папку, в которую установлена игра: в ней лежат папки System и Data.",
+                "Не удалось найти игру. Укажите папку, в которую установлен Архолос или Готика 2: "
+                "в ней лежат папки System и Data.\n\n"
+                "Если играете в мод через стартер, лучше сначала запустить игру: меню само узнает, какой мод выбран.",
             )
-            chosen = filedialog.askdirectory(title="Папка «Хроники Миртаны: Архолос»")
+            chosen = filedialog.askdirectory(title="Папка игры")
             if not chosen or not is_game_dir(Path(chosen)):
                 return None
             found = Path(chosen)
-        self.settings["game_dir"] = str(found)
-        save_settings(self.settings)
-        return found
+        return find_scripts(found, None)
+
+    def running_source(self) -> ScriptsSource | None:
+        """Скрипты запущенной игры. None — игра не запущена. Можно звать из любого потока."""
+        running = find_running_game()
+        if running is None:
+            if game_window.find_game_window() is not None:
+                raise gb.BridgeError("Не удалось узнать, какую игру или мод загрузила игра")
+            return None
+        key = (running.pid, running.command_line)
+        if key not in self._running_sources:
+            log.info("Запущенная игра: %s, командная строка: %s", running.game_dir, running.command_line)
+            self._running_sources[key] = find_scripts(running.game_dir, running.mod_ini)
+        return self._running_sources[key]
+
+    def _follow_running_game(self) -> None:
+        """Меню открыли поверх игры: если в ней другой мод, сразу перестраиваем список предметов."""
+        try:
+            current = self.running_source()
+        except (gb.BridgeError, OSError) as exc:
+            log.warning("Не удалось узнать скрипты запущенной игры: %s", exc)
+            return
+        if current is not None and (self.source is None or current.file != self.source.file):
+            self.load_source(current)
+
+    def check_scripts(self) -> None:
+        """Перед командами с номерами предметов и ремёслами: список собран из тех же скриптов, что у игры.
+
+        Иначе номер предмета из одного мода выдаст в другом совсем не тот предмет.
+        """
+        current = self.running_source()
+        if current is None or self.source is None or current.file == self.source.file:
+            return
+        self.ui_queue.put(lambda: self.load_source(current))
+        raise gb.BridgeError(f"запущена другая игра или мод ({current.title}). "
+                             "Обновляю список предметов, повторите действие")
 
     def refresh_tabs(self) -> None:
         for tab in (*self.tabs, *self.collections.values()):
@@ -840,6 +976,7 @@ class CheatMenuApp:
 
         def action():
             try:
+                self.check_scripts()
                 count = gb.count_item(item["index"])
             except (gb.BridgeError, game_window.GameNotFound):
                 return
@@ -876,6 +1013,8 @@ class CheatMenuApp:
         if not game_window.focus_window(self._menu_hwnd()):
             log.warning("Windows не дал перевести фокус на меню")
         self.root.focus_force()
+        if game_hwnd:
+            self._follow_running_game()
         if game_hwnd and not self.busy and self.current_page == HERO_PAGE:
             self.hero_tab.refresh_on_show()
         elif game_hwnd and self.current_tab() is not None:
@@ -948,6 +1087,7 @@ class CheatMenuApp:
     def give_item(self, item: dict, qty: int) -> None:
         """Предмет сразу в инвентарь героя, через DLL в игре."""
         def action():
+            self.check_scripts()
             gb.give_item(item["index"], qty)
             self.ui_queue.put(lambda: self.item_changed(item))
 
@@ -966,6 +1106,7 @@ class CheatMenuApp:
         quantity = self.item_quantity()
 
         def action():
+            self.check_scripts()
             removed = gb.remove_item(item["index"], quantity)
             if not removed:
                 return f"У героя нет предмета «{item['name']}»"
